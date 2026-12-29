@@ -1,0 +1,32 @@
+# Build and benchmark outputs
+/bin/
+/dist/
+/infergate
+/mock-backend
+/inferbench
+/third_party/
+/reports/
+*.tmp
+*.log
+*.test
+*.out
+
+# Local models and configuration
+/models/
+*.gguf
+.env
+.env.*
+*.local
+*.local.yaml
+.DS_Store
+
+# Keep captures and local exports outside the repository
+/docs/assets/
+/evidence/
+*.png
+*.jpg
+*.jpeg
+*.mp4
+*.pdf
+*.zip
+*.bundle

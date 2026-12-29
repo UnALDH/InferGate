@@ -1,0 +1,28 @@
+server:
+  listen_addr: "127.0.0.1:8080"
+  shutdown_grace_ms: 5000
+
+upstream:
+  base_url: "http://127.0.0.1:18081"
+  forward_mock_headers: true
+  health_path: "/health"
+  health_interval_ms: 2000
+  unhealthy_threshold: 3
+  propagate_cancel: true
+
+scheduler:
+  policy: "fifo"
+  max_concurrency: 2
+  max_queue_size: 16
+
+timeouts:
+  queue_timeout_ms: 5000
+  ttft_timeout_ms: 10000
+  stream_idle_timeout_ms: 10000
+  max_request_timeout_ms: 120000
+
+ratelimit:
+  enabled: false
+  rpm: 600
+  tpm: 200000
+  reserve_completion_cap: 256

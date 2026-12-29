@@ -1,0 +1,29 @@
+server:
+  # Bind IPv4 explicitly: WSL2 localhost relay maps [::]:8080 only to [::1],
+  # causing Windows IPv4 clients (127.0.0.1:8080) to receive connection refused.
+  listen_addr: "127.0.0.1:8080"
+  shutdown_grace_ms: 10000
+
+upstream:
+  base_url: "http://127.0.0.1:18080"
+  health_path: "/health"
+  health_interval_ms: 2000
+  unhealthy_threshold: 3
+  propagate_cancel: true
+
+scheduler:
+  policy: "virtual_deadline"
+  max_concurrency: 2
+  max_queue_size: 16
+
+timeouts:
+  queue_timeout_ms: 15000
+  ttft_timeout_ms: 30000
+  stream_idle_timeout_ms: 15000
+  max_request_timeout_ms: 180000
+
+ratelimit:
+  enabled: false
+  rpm: 120
+  tpm: 60000
+  reserve_completion_cap: 256

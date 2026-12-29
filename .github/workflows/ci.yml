@@ -1,0 +1,170 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Vet, Race Test & E2E Smoke
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.22.2
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.2'
+          cache: true
+
+      - name: Verify Go toolchain
+        run: go version
+
+      - name: Check formatting (gofmt)
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Files are not gofmt-formatted:" >&2
+            printf '%s\n' "$unformatted" >&2
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run race-enabled unit and integration tests
+        run: go test -race -count=1 -v ./...
+
+      - name: Build Go binaries
+        run: |
+          mkdir -p bin
+          go build -o bin/mock-backend ./cmd/mock-backend
+          go build -o bin/infergate ./cmd/infergate
+          go build -o bin/inferbench ./cmd/inferbench
+
+      - name: Run end-to-end smoke test (streaming, cancel & 12 metrics)
+        shell: bash
+        run: |
+          set -euo pipefail
+          MOCK_PORT=29081
+          GW_PORT=29080
+          MOCK_URL="http://127.0.0.1:${MOCK_PORT}"
+          GW_URL="http://127.0.0.1:${GW_PORT}"
+          TMP_DIR="$(mktemp -d)"
+          MOCK_PID=""
+          GW_PID=""
+
+          cleanup() {
+            local rc=$?
+            if [ "$rc" -ne 0 ]; then
+              echo "--- mock.log ---" >&2
+              cat "${TMP_DIR}/mock.log" >&2 || true
+              echo "--- gateway.log ---" >&2
+              cat "${TMP_DIR}/gateway.log" >&2 || true
+            fi
+            if [ -n "$GW_PID" ]; then kill "$GW_PID" 2>/dev/null || true; wait "$GW_PID" 2>/dev/null || true; fi
+            if [ -n "$MOCK_PID" ]; then kill "$MOCK_PID" 2>/dev/null || true; wait "$MOCK_PID" 2>/dev/null || true; fi
+            rm -rf "$TMP_DIR"
+          }
+          trap cleanup EXIT
+
+          wait_ready() {
+            local pid="$1" url="$2"
+            for _ in $(seq 1 50); do
+              if ! kill -0 "$pid" 2>/dev/null; then
+                echo "ERROR: process $pid exited prematurely while waiting for $url" >&2
+                return 1
+              fi
+              if curl -sf "$url" >/dev/null 2>&1; then return 0; fi
+              sleep 0.1
+            done
+            echo "ERROR: $url did not become ready" >&2
+            return 1
+          }
+
+          ./bin/mock-backend \
+            -addr "127.0.0.1:${MOCK_PORT}" \
+            -max-slots 2 \
+            -ttft-ms 30 \
+            -token-interval-ms 15 \
+            -tokens 25 \
+            -respect-cancel=true >"${TMP_DIR}/mock.log" 2>&1 &
+          MOCK_PID=$!
+          wait_ready "$MOCK_PID" "${MOCK_URL}/health"
+
+          cat >"${TMP_DIR}/gateway-smoke.yaml" <<EOF
+          server:
+            listen_addr: "127.0.0.1:${GW_PORT}"
+            shutdown_grace_ms: 2000
+          upstream:
+            base_url: "${MOCK_URL}"
+            health_path: "/health"
+            health_interval_ms: 2000
+            unhealthy_threshold: 3
+            propagate_cancel: true
+            forward_mock_headers: true
+          scheduler:
+            policy: "virtual_deadline"
+            max_concurrency: 2
+            max_queue_size: 8
+          timeouts:
+            queue_timeout_ms: 5000
+            ttft_timeout_ms: 5000
+            stream_idle_timeout_ms: 5000
+            max_request_timeout_ms: 30000
+          EOF
+
+          ./bin/infergate -config "${TMP_DIR}/gateway-smoke.yaml" >"${TMP_DIR}/gateway.log" 2>&1 &
+          GW_PID=$!
+          wait_ready "$GW_PID" "${GW_URL}/readyz"
+
+          echo "=== Verify /healthz ==="
+          curl -sf "${GW_URL}/healthz" | grep -q '"status":"ok"'
+
+          echo "=== Verify /readyz ==="
+          curl -sf "${GW_URL}/readyz" | grep -q '"status":"ready"'
+
+          echo "=== Verify /metrics exposes all 12 infergate_* metrics ==="
+          METRICS_BEFORE="$(curl -sf "${GW_URL}/metrics")"
+          METRIC_COUNT="$(printf '%s\n' "$METRICS_BEFORE" | grep -c '^# HELP infergate_')"
+          echo "Found ${METRIC_COUNT} infergate_* metrics"
+          test "$METRIC_COUNT" -eq 12
+
+          echo "=== Run 5-request streaming + cancel smoke via inferbench ==="
+          SMOKE_OUT="$(./bin/inferbench \
+            -url "${GW_URL}/v1/chat/completions" \
+            -mock-url "${MOCK_URL}" \
+            -label "ci_smoke" \
+            -concurrency 2 \
+            -total-requests 5 \
+            -seed 42 \
+            -cancel-rate 0.40 \
+            -cancel-after-chunks 3 \
+            -ttft-ms 30 \
+            -token-interval-ms 15 \
+            -tokens 25 \
+            -out-csv "${TMP_DIR}/smoke.csv")"
+          printf '%s\n' "$SMOKE_OUT"
+
+          printf '%s\n' "$SMOKE_OUT" | grep -Eq '\| ci_smoke \| .* \| [1-9][0-9]*/[1-9][0-9]*/0/0/0 \|'
+          printf '%s\n' "$SMOKE_OUT" | grep -Eq 'MockStats -> .*saved=[1-9][0-9]* wasted=0'
+
+          echo "=== Verify terminal-state metrics recorded ==="
+          METRICS_OK=0
+          for _ in $(seq 1 20); do
+            METRICS_AFTER="$(curl -sf "${GW_URL}/metrics")"
+            if printf '%s\n' "$METRICS_AFTER" | grep -Eq '^infergate_requests_total\{terminal_state="completed"\} [1-9]' && \
+               printf '%s\n' "$METRICS_AFTER" | grep -Eq '^infergate_requests_total\{terminal_state="canceled_streaming"\} [1-9]'; then
+              METRICS_OK=1
+              break
+            fi
+            sleep 0.1
+          done
+          test "$METRICS_OK" -eq 1
+          echo "=== Smoke test passed ==="
